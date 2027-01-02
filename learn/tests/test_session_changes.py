@@ -350,6 +350,17 @@ class TestSessionChangeReminders:
         assert await self._remind(db) == 1
         assert await self._remind(db) == 0
 
+    async def test_moved_session_between_daily_runs(self, db, emails):
+        from types import SimpleNamespace
+
+        await self._setup(db)
+        assert (await _patch(db, {"start_time": self._soon(db, "+1 hour")})).status == 200
+        before = len(emails)
+        for _ in range(2):
+            await worker.on_scheduled(SimpleNamespace(cron="50 * * * *"), make_env(db=db), None)
+        assert len(emails) == before + 1
+        assert await self._remind(db) == 0
+
     async def test_unmoved_session_is_not_reminded_again(self, db, emails):
         await self._setup(db)
         assert (await _patch(db, {"location": "Room 2", "title": "New"})).status == 200
@@ -413,8 +424,8 @@ class TestCancelledSessionsAreNotCounted:
         assert [a["session_count"] for a in json.loads(r.body)["hosted_activities"]] == [1]
 
     async def test_server_rendered_list(self, db):
-        payload = await worker._server_list_activities(make_env(db=db))
-        assert [a["session_count"] for a in payload["activities"]] == [1]
+        text, _ = await worker._server_activity_list_json(make_env(db=db))
+        assert [a["session_count"] for a in json.loads(f"[{text}]")] == [1]
 
     async def test_classes_near_me(self, db):
         async def near(code):
@@ -431,3 +442,82 @@ def test_failed_save_reopens_a_dialog_closed_with_escape():
     save = page.split("async function saveSession(", 1)[1].split("} finally {", 1)[0]
     on_error = save.split("} catch (err) {", 1)[1]
     assert "if (!dialog.open) dialog.showModal();" in on_error.split("showDialogError(", 1)[0]
+
+
+async def test_retry_schedule_is_separate_from_daily_work(db, monkeypatch):
+    from types import SimpleNamespace
+
+    env = make_env(db=db)
+    retry = AsyncMock()
+    reminders = AsyncMock(return_value={"sent": 0})
+    cleanup = AsyncMock()
+    monkeypatch.setattr(worker, "_retry_session_jobs", retry)
+    monkeypatch.setattr(worker, "run_scheduled_reminders", reminders)
+    monkeypatch.setattr(worker, "_delete_pending_files", cleanup)
+    await worker.on_scheduled(SimpleNamespace(cron="20 * * * *"), env, None)
+    retry.assert_awaited_once_with(env)
+    reminders.assert_not_awaited()
+    cleanup.assert_not_awaited()
+    await worker.on_scheduled(SimpleNamespace(cron="0 13 * * *"), env, None)
+    retry.assert_awaited_once_with(env)
+    reminders.assert_awaited_once_with(env)
+    cleanup.assert_awaited_once_with(env, 200)
+
+
+async def test_old_backlog_gets_an_attempt_before_expiry(db, emails, monkeypatch):
+    _add_learner(db, "learner")
+    with monkeypatch.context() as patch:
+        patch.setattr(worker, "_deliver_session_job", AsyncMock())
+        assert (await _cancel(db)).status == 200
+    payload = db.con.execute("SELECT payload FROM session_notification_jobs").fetchone()[0]
+    for i in range(20):
+        db.insert("session_notification_jobs", id=str(i), payload=payload)
+    db.con.execute("UPDATE session_notification_jobs SET created_at=datetime('now','-8 days')")
+    env = make_env(db=db)
+    await worker._retry_session_jobs(env)
+    assert len(emails) == 20
+    await worker._retry_session_jobs(env)
+    assert len(emails) == 21
+
+
+async def test_large_activity_batches_notifications_and_delivery_records(db, emails, monkeypatch):
+    for i in range(53):
+        _add_learner(db, f"user-{i}")
+    batch = AsyncMock(wraps=db.batch)
+    monkeypatch.setattr(db, "batch", batch)
+    assert (await _cancel(db)).status == 200
+    assert len(emails) == len(_notes(db)) == 53
+    # Skip the initial transaction that cancels the session and queues the job.
+    assert [len(call.args[0]) for call in batch.await_args_list[1:]] == [50, 50, 6, 10, 10, 10, 10, 10, 3]
+
+
+async def test_expired_job_is_removed_after_failed_final_retry(db, monkeypatch):
+    _add_learner(db, "learner")
+    send = AsyncMock(return_value=False)
+    monkeypatch.setattr(worker, "_send_email", send)
+    assert (await _cancel(db)).status == 200
+    send.assert_awaited_once()
+    db.con.execute(
+        "UPDATE session_notification_jobs SET created_at=datetime('now','-8 days'), available_at=datetime('now')"
+    )
+    await worker._retry_session_jobs(make_env(db=db))
+    assert send.await_count == 2
+    assert db.con.execute("SELECT count(*) FROM session_notification_jobs").fetchone()[0] == 0
+
+
+async def test_email_retry_preserves_deleted_notification(db, monkeypatch):
+    _add_learner(db, "learner")
+    send = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(worker, "_send_email", send)
+    assert (await _cancel(db)).status == 200
+    assert len(_notes(db)) == 1
+    db.con.execute("DELETE FROM notifications")
+    db.con.execute("UPDATE session_notification_jobs SET available_at=datetime('now')")
+    await worker._retry_session_jobs(make_env(db=db))
+    assert send.await_count == 2
+    assert not _notes(db)
+
+
+def test_unscheduled_session_has_no_calendar_slot():
+    event = {"uid": "session-ses-1@alphaonelabs.com", "start_time": "", "end_time": "2030-01-01 11:00"}
+    assert "BEGIN:VEVENT" not in worker._generate_vcalendar([event])

@@ -44,9 +44,6 @@ Static HTML pages (public/) are served via Workers Sites (KV binding).
 
 import asyncio
 import base64
-from email.parser import BytesParser
-from email.policy import default as _email_default_policy
-import html as _html
 import datetime
 import hashlib
 import heapq
@@ -204,14 +201,32 @@ def _derive_key(secret: str) -> bytes:
     return hashlib.sha256(secret.encode("utf-8")).digest()
 
 
-def _derive_aes_key_bytes(secret: str) -> bytes:
+async def _pbkdf2(digest: str, secret: bytes, salt: bytes, iterations: int) -> bytes:
+    """PBKDF2-HMAC with the platform's own crypto: in Python it takes about 20 times longer,
+    far more than Cloudflare's Free plan allows one request."""
+    if iterations <= 100_000:  # Cloudflare refuses more
+        try:
+            key = await js.crypto.subtle.importKey(
+                "raw", to_js(secret, create_pyproxies=False), "PBKDF2", False, to_js(["deriveBits"]))
+            algo = to_js({
+                "name": "PBKDF2", "hash": {"sha256": "SHA-256", "sha1": "SHA-1"}[digest],
+                "salt": salt, "iterations": iterations,
+            }, dict_converter=js.Object.fromEntries)
+            bits = await js.crypto.subtle.deriveBits(algo, key, hashlib.new(digest).digest_size * 8)
+            return bytes(js.Uint8Array.new(bits))
+        except Exception as exc:
+            print(json.dumps({"level": "warn", "where": "_pbkdf2", "error": str(exc)}))
+    return hashlib.pbkdf2_hmac(digest, secret, salt, iterations)
+
+
+async def _derive_aes_key_bytes(secret: str) -> bytes:
     """Derive a 32-byte AES-256 key via PBKDF2-SHA256 with a fixed domain salt.
 
     Note: 100k iterations are intentional for key hardening. For high-throughput
     paths, callers can cache the derived key bytes for the duration of a request.
     """
     salt = hashlib.sha256(b"aol-edu-aes-salt-v1" + secret.encode()).digest()
-    return hashlib.pbkdf2_hmac("sha256", secret.encode("utf-8"), salt, 100_000)
+    return await _pbkdf2("sha256", secret.encode("utf-8"), salt, 100_000)
 
 
 async def _import_aes_key(key_bytes: bytes) -> object:
@@ -227,10 +242,15 @@ async def _get_aes_crypto_key(secret: str) -> object:
     cached = _AES_CRYPTO_KEY_CACHE.get(secret)
     if cached is not None:
         return cached
-    key_bytes = _derive_aes_key_bytes(secret)
+    key_bytes = await _derive_aes_key_bytes(secret)
     crypto_key = await _import_aes_key(key_bytes)
     _AES_CRYPTO_KEY_CACHE[secret] = crypto_key
     return crypto_key
+
+
+# Text anyone can read is stored with this mark instead of being encrypted. Encrypted values
+# never start with it, and the decrypt functions hand the text back as it is.
+_PLAIN_MARK = "plain:"
 
 
 async def encrypt_aes(plaintext: str, secret: str) -> str:
@@ -265,6 +285,8 @@ async def decrypt_aes(ciphertext: str, secret: str) -> str:
     """
     if not ciphertext:
         return ""
+    if ciphertext.startswith(_PLAIN_MARK):
+        return ciphertext[len(_PLAIN_MARK):]
     if not ciphertext.startswith("v1:"):
         return _decrypt_xor(ciphertext, secret)
     try:
@@ -292,6 +314,8 @@ async def decrypt_aes_with_key(ciphertext: str, crypto_key: object, secret: str)
     """
     if not ciphertext:
         return ""
+    if ciphertext.startswith(_PLAIN_MARK):
+        return ciphertext[len(_PLAIN_MARK):]
     if not ciphertext.startswith("v1:"):
         return _decrypt_xor(ciphertext, secret)
     try:
@@ -325,19 +349,22 @@ async def _batch_decrypt_aes(values, secret: str) -> Dict[str, str]:
     """Decrypt unique non-empty ciphertexts concurrently in a single edge pass."""
     unique = []
     seen = set()
+    plain = {}
     for val in values:
         s = val or ""
-        if s and s not in seen:
+        if s.startswith(_PLAIN_MARK):
+            plain[s] = s[len(_PLAIN_MARK):]
+        elif s and s not in seen:
             seen.add(s)
             unique.append(s)
     if not unique:
-        return {}
+        return plain
     has_v1 = any(s.startswith("v1:") for s in unique)
     crypto_key = await _get_aes_crypto_key(secret) if has_v1 else None
     decrypted = await asyncio.gather(
         *(decrypt_aes_with_key(s, crypto_key, secret) for s in unique)
     )
-    return dict(zip(unique, decrypted))
+    return {**plain, **dict(zip(unique, decrypted))}
 
 
 def _decrypt_xor(ciphertext: str, secret: str) -> str:
@@ -391,20 +418,20 @@ def _user_salt(username: str) -> bytes:
     return hashlib.sha256(_PEPPER + username.encode("utf-8")).digest()
 
 
-def hash_password(password: str, username: str) -> str:
+async def make_password_hash(password: str, username: str) -> str:
     """PBKDF2-SHA256 with a random salt: pbkdf2_sha256$iterations$salt$hash.
 
     ``username`` is unused; it is kept so existing callers don't change.
     """
     salt = secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), _PBKDF2_IT)
+    dk = await _pbkdf2("sha256", password.encode("utf-8"), salt.encode("utf-8"), _PBKDF2_IT)
     encoded = base64.b64encode(dk).decode("ascii")
     return f"pbkdf2_sha256${_PBKDF2_IT}${salt}${encoded}"
 
 
-def _legacy_hash_password(password: str, username: str) -> str:
+async def _legacy_hash_password(password: str, username: str) -> str:
     """Old format: Base64 PBKDF2-SHA256 with salt derived from username + pepper."""
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), _user_salt(username), _PBKDF2_IT)
+    dk = await _pbkdf2("sha256", password.encode("utf-8"), _user_salt(username), _PBKDF2_IT)
     return base64.b64encode(dk).decode("ascii")
 
 
@@ -413,15 +440,15 @@ def is_legacy_password_hash(stored: str) -> bool:
     return bool(stored) and "$" not in stored
 
 
-def verify_password(password: str, stored: str, username: str) -> bool:
-    if _verify_django_password(password, stored):
+async def check_password(password: str, stored: str, username: str) -> bool:
+    if await _verify_django_password(password, stored):
         return True
     if not is_legacy_password_hash(stored):
         return False
-    return _hmac.compare_digest(_legacy_hash_password(password, username), stored)
+    return _hmac.compare_digest(await _legacy_hash_password(password, username), stored)
 
 
-def _verify_django_password(password: str, stored: str) -> bool:
+async def _verify_django_password(password: str, stored: str) -> bool:
     """Verify legacy Django PBKDF2 password hashes preserved during migration."""
     if not stored or "$" not in stored:
         return False
@@ -434,7 +461,7 @@ def _verify_django_password(password: str, stored: str) -> bool:
         else:
             return False
         iterations = int(iterations_raw)
-        dk = hashlib.pbkdf2_hmac(
+        dk = await _pbkdf2(
             digest, password.encode("utf-8"), salt.encode("utf-8"), iterations
         )
         calculated = base64.b64encode(dk).decode("ascii").strip()
@@ -2185,6 +2212,11 @@ async def init_db(env):
             user_id TEXT NOT NULL,
             PRIMARY KEY (job_id, user_id)
         )""",
+        """CREATE TABLE IF NOT EXISTS session_notification_in_app (
+            job_id TEXT NOT NULL REFERENCES session_notification_jobs(id) ON DELETE CASCADE,
+            user_id TEXT NOT NULL,
+            PRIMARY KEY (job_id, user_id)
+        )""",
     ]
     for sql in legacy_tables:
         await env.DB.prepare(sql).run()
@@ -2255,7 +2287,7 @@ async def seed_db(env, enc_key: str):
                 await encrypt_aes(display,  enc_key),
                 await encrypt_aes(uname,    enc_key),
                 await encrypt_aes(email,    enc_key),
-                hash_password(pw, uname),
+                await make_password_hash(pw, uname),
                 await encrypt_aes(role,     enc_key),
                 1,
             ).run()
@@ -2342,7 +2374,7 @@ async def seed_db(env, enc_key: str):
                 "(id,title,description,type,format,schedule_type,host_id)"
                 " VALUES (?,?,?,?,?,?,?)"
             ).bind(
-                act_id, title, await encrypt_aes(desc, enc_key),
+                act_id, title, await _activity_text(desc, None, enc_key),
                 atype, fmt, sched, host_id
             ).run()
         except Exception:
@@ -2492,7 +2524,7 @@ async def api_register(req, env):
             await encrypt_aes(name,     enc),
             await encrypt_aes(username, enc),
             await encrypt_aes(email,    enc),
-            hash_password(password, username),
+            await make_password_hash(password, username),
             await encrypt_aes(role, enc),
             0,
         ).run()
@@ -2585,7 +2617,7 @@ async def api_login(req, env):
     if not stored_username or stored_username == "[decryption error]":
         return err("Invalid username or password", 401)
 
-    if not verify_password(password, password_hash, stored_username):
+    if not await check_password(password, password_hash, stored_username):
         return err("Invalid username or password", 401)
 
     if not row.email_verified:
@@ -2600,7 +2632,7 @@ async def api_login(req, env):
 
     if is_legacy_password_hash(password_hash):
         try:
-            new_hash = hash_password(password, stored_username)
+            new_hash = await make_password_hash(password, stored_username)
             await env.DB.prepare("UPDATE users SET password_hash=? WHERE id=? AND password_hash=?").bind(
                 new_hash, user_id, password_hash
             ).run()
@@ -2899,7 +2931,7 @@ async def api_google_oauth_callback(req, env):
             ).bind(uid, blind_index(username, enc), email_hash,
                 await encrypt_aes((claims.get("name") or username)[:160], enc),
                 await encrypt_aes(username, enc), await encrypt_aes(email, enc),
-                hash_password(_base64url_encode(os.urandom(48)), username), await encrypt_aes("member", enc),
+                await make_password_hash(_base64url_encode(os.urandom(48)), username), await encrypt_aes("member", enc),
                 sub_hash, await encrypt_aes(claims["sub"], enc)).run()
             try:
                 await _ensure_user_profile(env, uid, enc, referred_by_user_id)
@@ -3170,7 +3202,7 @@ async def api_reset_password(req, env):
     if password_error:
         return err(password_error)
 
-    new_hash = hash_password(new_password, username)
+    new_hash = await make_password_hash(new_password, username)
 
     try:
         await env.DB.prepare(
@@ -3186,7 +3218,7 @@ async def api_reset_password(req, env):
     return ok(None, "Password reset successfully. You can now sign in with your new password.")
 
 
-_ACTIVITY_LIST_CACHE_SECONDS = 15
+_ACTIVITY_LIST_CACHE_SECONDS = 60
 _PUBLIC_ACTIVITY_STATUSES = frozenset({"published", "waitlist"})
 _HOST_SCOPED_LIST_STATUSES = frozenset({"draft", "archived", "all"})
 
@@ -3208,39 +3240,58 @@ def _empty_activity_list_payload(page: int = 1, page_size=None) -> Dict[str, Any
     }
 
 
+# Building these pages lists every activity, which costs so much that Cloudflare stops the
+# Worker (error 1102) when one copy of it does that a few times in a row. They are the same
+# for every visitor, so visitors get them from the edge cache.
+_EDGE_CACHED_PAGES = ("/", "/activity")
+
+
+async def _edge_cache_get(req):
+    """Return (cached response or None, cache key or None when this request can't be cached)."""
+    cache = getattr(getattr(js, "caches", None), "default", None)
+    if cache is None or req.method.upper() != "GET" or req.headers.get("Authorization"):
+        return None, None
+    try:
+        key = js.Request.new(req.url)
+        return await cache.match(key) or None, key
+    except Exception:
+        return None, None
+
+
+async def _respond_and_cache(key, body: str, headers: Dict[str, str], where: str, cached_headers=None):
+    """Return the response, and keep a copy for as long as its Cache-Control header says.
+
+    The body goes to the platform as bytes: for a page this big, that is 5 times faster than text.
+    """
+    if key is None:
+        return Response(body, headers=headers)
+    data = to_js(body.encode("utf-8"))
+
+    def response(extra):
+        return js.Response.new(data, to_js({"headers": {**headers, **extra}}, dict_converter=js.Object.fromEntries))
+
+    try:
+        await js.caches.default.put(key, response(cached_headers or {}))
+    except Exception as exc:
+        print(json.dumps({"level": "warn", "where": where + ".cache_put", "error": str(exc)}))
+    return response({})
+
+
 async def api_list_activities_cached(req, env):
     """Serve the public catalog from the edge cache; it's identical for every visitor."""
-    cache = getattr(getattr(js, "caches", None), "default", None)
-    if req.headers.get("Authorization"):
-        cache = None
-    key = None
-    if cache is not None:
-        try:
-            key = js.Request.new(req.url)
-            hit = await cache.match(key)
-            if hit:
-                return Response(
-                    await hit.text(),
-                    headers={"Content-Type": "application/json", "X-Cache": "HIT", **_CORS},
-                )
-        except Exception:
-            key = None
-    body = json.dumps(await _activity_list_payload(req, env))
-    if key is not None:
-        try:
-            await cache.put(key, js.Response.new(body, to_js({
-                "headers": {
-                    "Content-Type": "application/json",
-                    "Cache-Control": f"public, max-age={_ACTIVITY_LIST_CACHE_SECONDS}",
-                },
-            }, dict_converter=js.Object.fromEntries)))
-        except Exception as exc:
-            print(json.dumps({"level": "warn", "where": "api_list_activities_cached.cache_put", "error": str(exc)}))
-    return Response(body, headers={"Content-Type": "application/json", "X-Cache": "MISS", **_CORS})
+    hit, key = await _edge_cache_get(req)
+    if hit is not None:
+        return hit
+    return await _respond_and_cache(
+        key, await _activity_list_response_json(req, env),
+        {"Content-Type": "application/json", **_CORS, "X-Cache": "MISS"},
+        "api_list_activities_cached",
+        {"X-Cache": "HIT", "Cache-Control": f"public, max-age={_ACTIVITY_LIST_CACHE_SECONDS}"},
+    )
 
 
 async def api_list_activities(req, env):
-    return json_resp(await _activity_list_payload(req, env))
+    return Response(await _activity_list_response_json(req, env), headers={"Content-Type": "application/json", **_CORS})
 
 
 def _parse_tag_names(raw: Any) -> list:
@@ -3334,60 +3385,133 @@ def _build_activity_list_query(
     return sql, binds
 
 
-async def _serialize_activity_rows(rows, enc: str, *, search: str = "") -> list:
-    """Batch-decrypt descriptions and host names and serialize activity rows."""
-    if not rows:
-        return []
-    plain_map = await _batch_decrypt_aes(
-        (
-            val
-            for row in rows
-            for val in (
-                getattr(row, "description", "") or "",
-                getattr(row, "host_name_enc", "") or "",
-            )
-        ),
-        enc,
+_PUBLIC_ACTIVITY_STATUSES = ("published", "waitlist")
+_PUBLIC_TEXT_FIELDS = ("description", "learning_objectives", "prerequisites")
+_PUBLIC_TEXT_BATCH = 40
+
+
+async def _activity_text(text: str, status: Optional[str], enc: str) -> str:
+    """Return activity text as it should be stored: encrypted only while the activity is not public."""
+    if not text:
+        return ""
+    if (status or "published") in _PUBLIC_ACTIVITY_STATUSES:
+        return _PLAIN_MARK + text
+    return await encrypt_aes(text, enc)
+
+
+_public_text_stored = False  # True once this copy of the Worker finds nothing left to convert
+
+
+async def _store_public_text(env) -> None:
+    """Stop encrypting the text of some of the public activities. Never raises."""
+    global _public_text_stored
+    if _public_text_stored:
+        return
+    encrypted = " OR ".join(
+        f"({field}<>'' AND substr({field},1,{len(_PLAIN_MARK)})<>'{_PLAIN_MARK}')" for field in _PUBLIC_TEXT_FIELDS
     )
-    activities = []
-    search_l = (search or "").lower()
-    for row in rows:
-        desc = plain_map.get(getattr(row, "description", "") or "", "")
-        host_name = plain_map.get(getattr(row, "host_name_enc", "") or "", "")
-        if search_l and (
-            search_l not in (row.title or "").lower()
-            and search_l not in (desc or "").lower()
-        ):
-            continue
-        raw_tags = getattr(row, "tag_names", None)
-        if raw_tags is None:
-            raw_tags = getattr(row, "tags", None)
-        activities.append({
-            "id":                row.id,
-            "title":             row.title,
-            "description":       desc,
-            "type":              row.type,
-            "format":            row.format,
-            "schedule_type":     row.schedule_type,
-            "status":            getattr(row, "status", "published"),
-            "slug":              getattr(row, "slug", "") or "",
-            "image_url":         getattr(row, "image_url", "") or "",
-            "price_cents":       int(getattr(row, "price_cents", 0) or 0),
-            "price_currency":    getattr(row, "price_currency", "USD") or "USD",
-            "max_students":      getattr(row, "max_students", 0) or 0,
-            "level":             getattr(row, "level", "") or "",
-            "is_featured":       bool(getattr(row, "is_featured", 0)),
-            "host_name":         host_name,
-            "participant_count": int(getattr(row, "participant_count", 0) or 0),
-            "interest_count":    int(getattr(row, "interest_count", 0) or 0),
-            "session_count":     int(getattr(row, "session_count", 0) or 0),
-            "tags":              _parse_tag_names(raw_tags),
-            "created_at":        row.created_at,
-        })
+    try:
+        found = await env.DB.prepare(
+            "SELECT id,description,learning_objectives,prerequisites FROM activities"
+            f" WHERE COALESCE(status,'published') IN ('published','waitlist') AND ({encrypted}) LIMIT ?"
+        ).bind(_PUBLIC_TEXT_BATCH).all()
+        old = [
+            (row.id, field, getattr(row, field, None) or "")
+            for row in found.results or [] for field in _PUBLIC_TEXT_FIELDS
+        ]
+        old = [item for item in old if item[2] and not item[2].startswith(_PLAIN_MARK)]
+        text = await _batch_decrypt_aes((value for _, _, value in old), env.ENCRYPTION_KEY)
+        updates = [
+            # the last condition keeps an edit or a change to draft that happened meanwhile
+            env.DB.prepare(
+                f"UPDATE activities SET {field}=? WHERE id=? AND {field}=?"
+                " AND COALESCE(status,'published') IN ('published','waitlist')"
+            ).bind(_PLAIN_MARK + text[value], act_id, value)
+            for act_id, field, value in old if text[value] != "[decryption error]"
+        ]
+        if updates:
+            await env.DB.batch(updates)
+        else:
+            _public_text_stored = True
+    except Exception as exc:
+        print(json.dumps({"level": "warn", "where": "store_public_text", "error": str(exc)}))
+
+
+# The database puts the character 1, which JSON writes as \u0001, before encrypted values.
+_ENCRYPTED_JSON_RE = re.compile(r'"\\u0001([^"\\]*)"')
+
+
+def _stored_text_sql(column: str) -> str:
+    return (
+        f"CASE WHEN COALESCE({column},'')='' THEN ''"
+        f" WHEN substr({column},1,{len(_PLAIN_MARK)})='{_PLAIN_MARK}' THEN substr({column},{len(_PLAIN_MARK) + 1})"
+        f" ELSE char(1)||{column} END"
+    )
+
+
+_ACTIVITY_JSON_SQL = (
+    "SELECT json_object('id',id,'title',title,"
+    f"'description',{_stored_text_sql('description')},"
+    "'type',type,'format',format,'schedule_type',schedule_type,'status',status,"
+    "'slug',COALESCE(slug,''),'image_url',COALESCE(image_url,''),"
+    "'price_cents',COALESCE(price_cents,0),'price_currency',COALESCE(NULLIF(price_currency,''),'USD'),"
+    "'max_students',COALESCE(max_students,0),'level',COALESCE(level,''),"
+    "'is_featured',json(CASE WHEN is_featured THEN 'true' ELSE 'false' END),"
+    f"'host_name',{_stored_text_sql('host_name_enc')},"
+    "'participant_count',participant_count,'interest_count',interest_count,"
+    "'session_count',session_count,'tags',json(tag_names),'created_at',created_at) FROM ("
+)
+
+
+def _join_rows(rows) -> str:
+    """Join the one value of each row with commas."""
+    if isinstance(rows, list):
+        return ",".join(row[0] for row in rows)
+    return js.Array.prototype.join.call(rows, ",")
+
+
+async def _activity_list_json(env, **filters):
+    """Return (the activities as JSON objects separated by commas, how many there are).
+
+    The database writes the JSON. Reading every field of every activity in Python instead takes
+    several times as long as Cloudflare's Free plan allows a request.
+    """
+    sql, binds = _build_activity_list_query(**filters)
+    stmt = env.DB.prepare(_ACTIVITY_JSON_SQL + sql + ")")
+    rows = await (stmt.bind(*binds) if binds else stmt).raw()
+    text = _join_rows(rows)
+    encrypted = set(_ENCRYPTED_JSON_RE.findall(text))
+    if encrypted:
+        plain = await _batch_decrypt_aes(encrypted, env.ENCRYPTION_KEY)
+        for value in encrypted:  # few: one for each host
+            text = text.replace(f'"\\u0001{value}"', json.dumps(plain[value], ensure_ascii=False))
+    await _store_public_text(env)
+    return text, len(rows)
+
+
+def _first_activities(text: str, count: int) -> list:
+    """Parse only the first activities of a list made by _activity_list_json."""
+    decoder = json.JSONDecoder()
+    activities, pos = [], 0
+    while pos < len(text) and len(activities) < count:
+        activity, pos = decoder.raw_decode(text, pos)
+        activities.append(activity)
+        pos += 1  # the comma
     return activities
 
 
-async def _activity_list_payload(req, env):
+def _search_activities(activities: list, search: str) -> list:
+    search = search.lower()
+    return [a for a in activities if search in (a["title"] or "").lower() or search in a["description"].lower()]
+
+
+def _activity_list_body(text: str, total: int, page_size: Optional[int] = None, page: int = 1) -> str:
+    """The whole answer as JSON text, with every activity on one page."""
+    pagination = {"page": page, "page_size": total if page_size is None else page_size, "total": total, "total_pages": 1}
+    return '{"activities": [' + text + '], "pagination": ' + json.dumps(pagination) + "}"
+
+
+async def _activity_list_response_json(req, env) -> str:
     parsed = urlparse(req.url)
     params = parse_qs(parsed.query)
     atype  = (params.get("type")   or [None])[0]
@@ -3397,7 +3521,6 @@ async def _activity_list_payload(req, env):
     status = (params.get("status") or ["catalog"])[0]
     if status not in {"catalog", "published", "waitlist", "draft", "archived", "all"}:
         status = "catalog"
-    enc    = env.ENCRYPTION_KEY
     page_raw = (params.get("page") or [None])[0]
     page_size_raw = (params.get("page_size") or [None])[0]
     try:
@@ -3414,28 +3537,23 @@ async def _activity_list_payload(req, env):
     if status in _HOST_SCOPED_LIST_STATUSES:
         user = verify_token(req.headers.get("Authorization") or "", env.JWT_SECRET)
         if not user:
-            return _empty_activity_list_payload(page, page_size)
+            return json.dumps(_empty_activity_list_payload(page, page_size))
         host_scope_id = user["id"]
 
-    sql, binds = _build_activity_list_query(
-        atype=atype, fmt=fmt, tag=tag, status=status, host_id=host_scope_id,
-    )
-
-    async def fetch_activities():
-        stmt = env.DB.prepare(sql)
-        return await stmt.bind(*binds).all() if binds else await stmt.all()
-
+    filters = {"atype": atype, "fmt": fmt, "tag": tag, "status": status, "host_id": host_scope_id}
     try:
-        res = await fetch_activities()
+        text, total = await _activity_list_json(env, **filters)
     except Exception as e:
         if not _is_no_such_table_error(e):
             raise
         await init_db(env)
-        res = await fetch_activities()
+        text, total = await _activity_list_json(env, **filters)
+    if not search and not page_size:
+        return _activity_list_body(text, total, page=page)
 
-    rows = list(res.results or [])
-    activities = await _serialize_activity_rows(rows, enc, search=search or "")
-
+    activities = json.loads("[" + text + "]")
+    if search:
+        activities = _search_activities(activities, search)
     total = len(activities)
     if page_size:
         total_pages = max(1, (total + page_size - 1) // page_size)
@@ -3446,7 +3564,7 @@ async def _activity_list_payload(req, env):
     else:
         total_pages = 1
 
-    return {
+    return json.dumps({
         "activities": activities,
         "pagination": {
             "page": page,
@@ -3454,7 +3572,7 @@ async def _activity_list_payload(req, env):
             "total": total,
             "total_pages": total_pages,
         },
-    }
+    })
 
 def _parse_price_cents(value):
     """Return (cents, error). Rejects fractional cents, bad types and out-of-range amounts."""
@@ -3536,7 +3654,7 @@ async def api_create_activity(req, env):
             " VALUES (?,?,?,?,?,?,?,?,?,?)"
         ).bind(
             act_id, title,
-            await encrypt_aes(description, enc) if description else "",
+            await _activity_text(description, None, enc),
             atype, fmt, schedule_type, user["id"], slug,
             price_cents, price_currency,
         ).run()
@@ -3812,7 +3930,7 @@ async def api_update_activity(activity_ref: str, req, env):
 
     try:
         act = await env.DB.prepare(
-            "SELECT id,host_id,slug FROM activities WHERE id=? OR slug=? LIMIT 1"
+            "SELECT id,host_id,slug,status FROM activities WHERE id=? OR slug=? LIMIT 1"
         ).bind(activity_ref, activity_ref).first()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_update_activity.lookup")
@@ -3842,7 +3960,7 @@ async def api_update_activity(activity_ref: str, req, env):
             if len(value) > limit:
                 return err(f"{field} must be at most {limit} characters")
             sets.append(f"{field}=?")
-            binds.append(await encrypt_aes(value, enc) if value else "")
+            binds.append(await _activity_text(value, getattr(act, "status", None), enc))
 
     for field, allowed in (
         ("type", _ACTIVITY_TYPES),
@@ -4017,6 +4135,9 @@ def _generate_vcalendar(
         lines.append(f"X-WR-CALDESC:{_escape_ical_text(calendar_description)}")
 
     for ev in events:
+        start_dt = _parse_iso_datetime(ev.get("start_time"))
+        if not start_dt and ev.get("uid", "").startswith("session-"):
+            continue  # Unscheduled sessions have no calendar slot.
         lines.append("BEGIN:VEVENT")
         lines.append(f"UID:{ev.get('uid', str(uuid.uuid4()) + '@alphaonelabs.com')}")
 
@@ -4027,7 +4148,6 @@ def _generate_vcalendar(
         if updated:
             lines.append(f"LAST-MODIFIED:{dtstamp_str}")
 
-        start_dt = _parse_iso_datetime(ev.get("start_time"))
         end_dt = _parse_iso_datetime(ev.get("end_time"))
 
         if not start_dt:
@@ -4543,7 +4663,7 @@ async def api_activity_waitlist(activity_ref, req, env):
     ).bind(act.id, act.host_id).all()
 
     enc = env.ENCRYPTION_KEY
-    key = await _import_aes_key(_derive_aes_key_bytes(enc))
+    key = await _get_aes_crypto_key(enc)
     learners = []
     total = 0
     for row in rows.results or []:
@@ -4565,7 +4685,7 @@ async def api_open_activity(activity_ref, req, env):
         return err("This class is no longer in the waiting room", 409)
 
     try:
-        key = await _import_aes_key(_derive_aes_key_bytes(env.ENCRYPTION_KEY))
+        key = await _get_aes_crypto_key(env.ENCRYPTION_KEY)
         publish = env.DB.prepare(
             "UPDATE activities SET status='published' WHERE id=? AND host_id=? AND status='waitlist'"
         ).bind(act.id, act.host_id)
@@ -5051,7 +5171,7 @@ async def api_change_password(req, env):
     if new_password == current_password:
         return err("New password must be different from your current password")
 
-    if not verify_password(current_password, row.password_hash, username):
+    if not await check_password(current_password, row.password_hash, username):
         return err("Current password is incorrect", 400)
 
     # Per-account cooldown so the inbox can't be flooded with confirmation emails.
@@ -5084,7 +5204,7 @@ async def api_change_password(req, env):
             " (id,user_id,token_hash,new_password_hash,expires_at) VALUES (?,?,?,?,?)"
         ).bind(
             new_id(), user["id"], token_hash,
-            hash_password(new_password, username), expires_at,
+            await make_password_hash(new_password, username), expires_at,
         ).run()
     except Exception as exc:
         await capture_exception(exc, req, env, "api_change_password.store_request")
@@ -5536,12 +5656,13 @@ async def _save_session_change(env, update, session_id: str, reset_reminders: bo
     return True
 
 
-async def _deliver_session_job(env, job_id):
-    """Lease a job. Failed attempts become eligible again on the next cron run."""
+async def _deliver_session_job(env, job_id, *, retry=False):
+    """Lease a job and allow another attempt after 15 minutes on failure."""
+    job = None
     try:
         job = await env.DB.prepare(
             "UPDATE session_notification_jobs SET available_at=datetime('now','+15 minutes')"
-            " WHERE id=? AND available_at<=datetime('now') RETURNING payload"
+            " WHERE id=? AND available_at<=datetime('now') RETURNING payload,available_at"
         ).bind(job_id).first()
         if not job:
             return
@@ -5562,19 +5683,21 @@ async def _deliver_session_job(env, job_id):
         await env.DB.prepare("DELETE FROM session_notification_jobs WHERE id=?").bind(job_id).run()
     except Exception as exc:
         print(json.dumps({"where": "_deliver_session_job", "error": type(exc).__name__}))
+        # Expire only after a failed retry, never while queued or leased by another worker.
+        if retry and job:
+            await env.DB.prepare(
+                "DELETE FROM session_notification_jobs WHERE id=? AND available_at=?"
+                " AND created_at<datetime('now','-7 days')"
+            ).bind(job_id, job.available_at).run()
 
 
 async def _retry_session_jobs(env):
-    # Give up after a week, so an address that always fails is not retried for ever.
-    await env.DB.prepare(
-        "DELETE FROM session_notification_jobs WHERE created_at<datetime('now','-7 days')"
-    ).run()
     jobs = await env.DB.prepare(
         "SELECT id FROM session_notification_jobs WHERE available_at<=datetime('now')"
         " ORDER BY available_at LIMIT 20"
     ).all()
     for job in jobs.results or []:
-        await _deliver_session_job(env, job.id)
+        await _deliver_session_job(env, job.id, retry=True)
 
 
 def _session_event_payload(session, env, req) -> dict:
@@ -8463,7 +8586,7 @@ _SITEMAP_STATIC_PAGES = (
 
 
 def _xml_escape(value: Any) -> str:
-    return _html.escape(str(value or ""), quote=True).replace("&#x27;", "&apos;")
+    return _escape_text(str(value or ""), quote=True).replace("&#x27;", "&apos;")
 
 
 def _sitemap_lastmod(raw_value: Any, fallback_date: str) -> str:
@@ -8679,19 +8802,6 @@ async def render_404(req, env, requested_path: str = ""):
     if content:
         try:
             content = await _render_template_source(content, env, req, {"requested_path": requested})
-            if '<div id="site-navbar"></div>' in content or '<div id="site-footer"></div>' in content:
-                navbar = await _load_static_text(env, "partials/navbar.html")
-                footer = await _load_static_text(env, "partials/footer.html")
-                if navbar:
-                    content = content.replace(
-                        '<div id="site-navbar"></div>',
-                        '<div id="site-navbar" data-inline="true">' + navbar + '</div>',
-                    )
-                if footer:
-                    content = content.replace(
-                        '<div id="site-footer"></div>',
-                        '<div id="site-footer" data-inline="true">' + footer + '</div>',
-                    )
         except Exception as exc:
             await capture_exception(exc, req, env, "render_404.template")
             content = None
@@ -8708,6 +8818,12 @@ async def render_404(req, env, requested_path: str = ""):
         status=404,
         headers={"Content-Type": "text/html; charset=utf-8", "Cache-Control": "public, max-age=60, s-maxage=300", **_CORS},
     )
+
+
+def _escape_text(text: str, quote: bool = True) -> str:
+    """Same as html.escape. Loading the html module would make every cold start slower."""
+    text = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    return text.replace('"', "&quot;").replace("'", "&#x27;") if quote else text
 
 
 def _html_escape(value: Any) -> str:
@@ -9791,7 +9907,7 @@ async def _legacy_ensure_user_exists(env, enc: str, user_id: str, label: str = "
         await encrypt_aes(label, enc),
         await encrypt_aes(username, enc),
         await encrypt_aes(email, enc),
-        hash_password(str(uuid.uuid4()), username),
+        await make_password_hash(str(uuid.uuid4()), username),
         await encrypt_aes("host", enc),
         1,
     ).run()
@@ -10725,7 +10841,11 @@ def _parse_template_attrs(raw: str) -> Dict[str, str]:
 
 
 def _json_for_html(data: Any) -> str:
-    text = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
+    return _json_text_for_html(json.dumps(data, ensure_ascii=False))
+
+
+def _json_text_for_html(text: str) -> str:
+    text = text.replace("</", "<\\/")
     return text.replace("{{", "{\\u007b").replace("{%", "{\\u0025")
 
 
@@ -10770,41 +10890,19 @@ def _activity_score(activity: Dict[str, Any]) -> int:
     )
 
 
-async def _server_list_activities(env, *, limit: int = 1000, atype: str = "", fmt: str = "", search: str = "", tag: str = "", status: str = "catalog", host_id: str = "") -> Dict[str, Any]:
-    limit = max(1, min(1000, int(limit or 1000)))
-    if status not in {"catalog", "published", "waitlist", "draft", "archived", "all"}:
-        status = "catalog"
-    # SSR has no host session for private statuses — never list them publicly.
-    if status in _HOST_SCOPED_LIST_STATUSES and not host_id:
-        return {"activities": [], "pagination": {"page": 1, "page_size": limit, "total": 0, "total_pages": 1}}
-    enc = env.ENCRYPTION_KEY
-    sql, binds = _build_activity_list_query(
-        atype=atype or None,
-        fmt=fmt or None,
-        tag=tag or None,
-        status=status,
-        host_id=host_id or None,
-        featured_first=True,
-        limit=limit,
-    )
-
+async def _server_activity_list_json(env, **filters):
+    """_activity_list_json for pages: an empty list while the tables don't exist."""
     try:
-        stmt = env.DB.prepare(sql)
-        res = await stmt.bind(*binds).all() if binds else await stmt.all()
+        return await _activity_list_json(env, featured_first=True, **filters)
     except Exception as exc:
         if _is_no_such_table_error(exc):
-            return {"activities": [], "pagination": {"page": 1, "page_size": limit, "total": 0, "total_pages": 1}}
+            return "", 0
         raise
-
-    rows = list(res.results or [])
-    activities = await _serialize_activity_rows(rows, enc, search=search or "")
-    return {"activities": activities, "pagination": {"page": 1, "page_size": limit, "total": len(activities), "total_pages": 1}}
 
 
 async def _server_featured_activities(env, limit: int) -> list:
-    payload = await _server_list_activities(env, limit=max(25, limit))
-    activities = payload.get("activities", [])
-    return sorted(activities, key=_activity_score, reverse=True)[:limit]
+    text, _ = await _server_activity_list_json(env, limit=max(25, limit))
+    return sorted(json.loads("[" + text + "]"), key=_activity_score, reverse=True)[:limit]
 
 
 _A1_CARD_CHIP_SVG = (
@@ -11154,7 +11252,7 @@ def _render_activity_social_meta_html(req, payload: Optional[Dict[str, Any]]) ->
     meta = _activity_social_details(req, payload)
 
     def esc(v: Any) -> str:
-        return _escape_template_braces(_html.escape(str(v or ""), quote=True))
+        return _escape_template_braces(_escape_text(str(v or ""), quote=True))
 
     tags = [
         f'<link rel="canonical" href="{esc(meta["canonical_url"])}" />',
@@ -11222,7 +11320,7 @@ def _build_activity_og_svg(req, payload: Dict[str, Any]) -> str:
     meta = _activity_social_details(req, payload)
 
     def svg_esc(v: Any) -> str:
-        return _html.escape(str(v or ""), quote=True)
+        return _escape_text(str(v or ""), quote=True)
 
     font_display = "'Barlow Condensed', 'Arial Narrow', Impact, 'Arial Black', sans-serif"
     font_body = "Inter, system-ui, -apple-system, 'Segoe UI', Arial, sans-serif"
@@ -12961,12 +13059,19 @@ async def _render_data_tag(name: str, attrs: Dict[str, str], env, req, context: 
     def requested_activity_filter(name: str) -> str:
         return (attrs.get(name) or (parsed_query.get(name) or [""])[0] or "").strip()
 
-    async def cached_activity_list(limit: int, atype: str = "", fmt: str = "", search: str = "", tag: str = "") -> Dict[str, Any]:
-        cache = context.setdefault("_activity_list_cache", {})
-        key = "|".join([str(limit), atype or "", fmt or "", search or "", tag or ""])
-        if key not in cache:
-            cache[key] = await _server_list_activities(env, limit=limit, atype=atype, fmt=fmt, search=search, tag=tag)
-        return cache[key]
+    async def requested_activities():
+        """The list for the page's filters, as (JSON text, count). Both activity tags use it."""
+        if "_activity_list" not in context:
+            text, total = await _server_activity_list_json(
+                env, limit=1000, atype=requested_activity_filter("type"), fmt=requested_activity_filter("format"),
+                tag=requested_activity_filter("tag"),
+            )
+            search = requested_activity_filter("q")
+            if search:
+                found = _search_activities(json.loads("[" + text + "]"), search)
+                text, total = json.dumps(found, ensure_ascii=False)[1:-1], len(found)
+            context["_activity_list"] = text, total
+        return context["_activity_list"]
 
     if name == "featured_activities_json":
         limit = _template_attr_int(attrs, "limit", 3, 1, 12)
@@ -12981,26 +13086,16 @@ async def _render_data_tag(name: str, attrs: Dict[str, str], env, req, context: 
         if activity_ref:
             return '<script id="server-activities-data" type="application/json">' + _json_for_html({"activities": [], "pagination": {"page": 1, "page_size": 0, "total": 0, "total_pages": 1}}) + '</script>'
         limit = _template_attr_int(attrs, "limit", 1000, 1, 1000)
-        payload = await cached_activity_list(
-            limit,
-            requested_activity_filter("type"),
-            requested_activity_filter("format"),
-            requested_activity_filter("q"),
-            requested_activity_filter("tag"),
-        )
-        return '<script id="server-activities-data" type="application/json">' + _json_for_html(payload) + '</script>'
+        text, total = await requested_activities()
+        if total > limit:
+            text, total = json.dumps(_first_activities(text, limit), ensure_ascii=False)[1:-1], limit
+        return ('<script id="server-activities-data" type="application/json">'
+                + _json_text_for_html(_activity_list_body(text, total, limit)) + '</script>')
     if name == "activity_cards":
         if activity_ref:
             return ""
         limit = _template_attr_int(attrs, "limit", 12, 1, 1000)
-        payload = await cached_activity_list(
-            max(limit, 1000),
-            requested_activity_filter("type"),
-            requested_activity_filter("format"),
-            requested_activity_filter("q"),
-            requested_activity_filter("tag"),
-        )
-        activities = payload.get("activities", [])[:limit]
+        activities = _first_activities((await requested_activities())[0], limit)
         if not activities:
             return '<div class="col-span-full a1s-panel p-8 text-center a1s-muted">No activities found yet.</div>'
         return "".join(_server_activity_card_html(a) for a in activities)
@@ -13131,54 +13226,75 @@ async def _load_static_text_uncached(env, normalized: str) -> Optional[str]:
     return None
 
 
-async def _render_template_source(source: str, env, req=None, context: Optional[Dict[str, Any]] = None) -> str:
-    context = context or {}
+_TEMPLATE_CACHE: Dict[str, list] = {}
+
+
+async def _template_parts(source: str, env) -> list:
+    """Split a template into text, ("tag", name, attrs) and ("var", path) parts.
+
+    Extends, blocks, includes, navbar and footer are filled in. That is the same for every
+    request, and it is most of the work of a page, so it is done once per Worker copy.
+    """
+    if source in _TEMPLATE_CACHE:
+        return _TEMPLATE_CACHE[source]
+    complete = True
+
+    async def load(key: str) -> str:
+        nonlocal complete
+        text = await _load_static_text(env, key.lstrip("/"))
+        if text is None:
+            complete = False  # perhaps only this time, so don't keep the result
+        return text or ""
+
     block_re = re.compile(r"{%\s*block\s+([A-Za-z_][\w]*)\s*%}([\s\S]*?){%\s*endblock\s*%}")
     extends_match = re.search(r"{%\s*extends\s+[\"']([^\"']+)[\"']\s*%}", source)
     if extends_match:
-        parent_key = extends_match.group(1).lstrip("/")
-        parent = await _load_static_text(env, parent_key) or ""
         blocks = {m.group(1): m.group(2) for m in block_re.finditer(source)}
-        def replace_parent_block(match):
-            return blocks.get(match.group(1), match.group(2))
-        html = block_re.sub(replace_parent_block, parent)
+        html = block_re.sub(lambda m: blocks.get(m.group(1), m.group(2)), await load(extends_match.group(1)))
     else:
-        html = re.sub(r"{%\s*extends\s+[\"'][^\"']+[\"']\s*%}", "", source)
-        html = block_re.sub(lambda m: m.group(2), html)
+        html = block_re.sub(lambda m: m.group(2), source)
 
     include_re = re.compile(r"{%\s*include\s+[\"']([^\"']+)[\"']\s*%}")
-    while True:
-        match = include_re.search(html)
-        if not match:
-            break
-        include_key = match.group(1).lstrip("/")
-        include = await _load_static_text(env, include_key) or ""
-        html = html[:match.start()] + include + html[match.end():]
+    while match := include_re.search(html):
+        html = html[:match.start()] + await load(match.group(1)) + html[match.end():]
 
-    tag_re = re.compile(r"{%\s*([A-Za-z_][\w]*)\s*([^%]*?)%}")
+    parts = []
     pos = 0
-    while True:
-        match = tag_re.search(html, pos)
-        if not match:
-            break
-        tag_name = match.group(1)
-        if tag_name in {"endblock", "block", "extends", "include"}:
-            replacement = ""
-        else:
-            replacement = await _render_data_tag(tag_name, _parse_template_attrs(match.group(2)), env, req, context)
-        html = html[:match.start()] + replacement + html[match.end():]
-        pos = match.start() + len(replacement)
+    for match in re.finditer(r"{%\s*([A-Za-z_]\w*)\s*([^%]*?)%}|{{\s*([A-Za-z_][\w.]*)\s*}}", html):
+        parts.append(html[pos:match.start()])
+        pos = match.end()
+        if match.group(3):
+            parts.append(("var", match.group(3)))
+        elif match.group(1) not in {"endblock", "block", "extends", "include"}:
+            parts.append(("tag", match.group(1), _parse_template_attrs(match.group(2))))
+    parts.append(html[pos:])
 
-    var_re = re.compile(r"{{\s*([A-Za-z_][\w.]*)\s*}}")
-    def replace_var(match):
-        value: Any = context
-        for part in match.group(1).split('.'):
-            if isinstance(value, dict):
-                value = value.get(part, "")
-            else:
-                value = getattr(value, part, "")
-        return _html_escape(value)
-    return var_re.sub(replace_var, html)
+    for name in ("navbar", "footer"):
+        slot = f'<div id="site-{name}"></div>'
+        if slot in html:
+            partial = await load(f"partials/{name}.html")
+            if partial:
+                filled = f'<div id="site-{name}" data-inline="true">{partial}</div>'
+                parts = [part.replace(slot, filled) if isinstance(part, str) else part for part in parts]
+    if complete and len(_TEMPLATE_CACHE) < 150:
+        _TEMPLATE_CACHE[source] = parts
+    return parts
+
+
+async def _render_template_source(source: str, env, req=None, context: Optional[Dict[str, Any]] = None) -> str:
+    context = context or {}
+    html = []
+    for part in await _template_parts(source, env):
+        if isinstance(part, str):
+            html.append(part)
+        elif part[0] == "tag":
+            html.append(await _render_data_tag(part[1], part[2], env, req, context))
+        else:
+            value: Any = context
+            for key in part[1].split("."):
+                value = value.get(key, "") if isinstance(value, dict) else getattr(value, key, "")
+            html.append(_html_escape(value))
+    return "".join(html)
 
 
 async def serve_static(path: str, env, req=None, status: int = 200):
@@ -13191,6 +13307,13 @@ async def serve_static(path: str, env, req=None, status: int = 200):
 
     ext  = key.rsplit(".", 1)[-1] if "." in key else "html"
     mime = _MIME.get(ext, "text/plain")
+
+    edge_key = None
+    url = urlparse(req.url) if req else None
+    if status == 200 and url and url.path in _EDGE_CACHED_PAGES and not url.query:
+        hit, edge_key = await _edge_cache_get(req)
+        if hit is not None:
+            return hit
     content = await _load_static_text(env, key)
 
     if content is None:
@@ -13204,31 +13327,18 @@ async def serve_static(path: str, env, req=None, status: int = 200):
     if ext == "html" and isinstance(content, str):
         try:
             content = await _render_template_source(content, env, req, {"path": urlparse(req.url).path if req else path})
-            if '<div id="site-navbar"></div>' in content or '<div id="site-footer"></div>' in content:
-                navbar = await _load_static_text(env, "partials/navbar.html")
-                footer = await _load_static_text(env, "partials/footer.html")
-                if navbar:
-                    content = content.replace(
-                        '<div id="site-navbar"></div>',
-                        '<div id="site-navbar" data-inline="true">' + navbar + '</div>',
-                    )
-                if footer:
-                    content = content.replace(
-                        '<div id="site-footer"></div>',
-                        '<div id="site-footer" data-inline="true">' + footer + '</div>',
-                    )
         except Exception as exc:
             await capture_exception(exc, req, env, "serve_static.template")
-    return Response(
-        content,
-        status=status,
-        headers={
-            "Content-Type": mime,
-            "Cache-Control": _static_cache_control(ext, key) if status == 200 else "no-store",
-            **_SECURITY_HEADERS,
-            **_CORS,
-        },
-    )
+            edge_key = None  # don't keep a page that is missing its data
+    headers = {
+        "Content-Type": mime,
+        "Cache-Control": _static_cache_control(ext, key) if status == 200 else "no-store",
+        **_SECURITY_HEADERS,
+        **_CORS,
+    }
+    if edge_key is not None:  # only when the status is 200
+        return await _respond_and_cache(edge_key, content, headers, "serve_static")
+    return Response(content, status=status, headers=headers)
 
 class ClassroomDO(DurableObject):
     """Room-scoped virtual classroom Durable Object managing WebRTC signaling, presence,
@@ -16063,6 +16173,10 @@ async def _parse_multipart_material(req):
                 raw_bytes = raw_text.encode("latin-1") if isinstance(raw_text, str) else bytes(raw_text or b"")
 
     header_bytes = f"Content-Type: {ct_header}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
+    # Imported here because loading them takes longer than starting the rest of the site.
+    from email.parser import BytesParser
+    from email.policy import default as _email_default_policy
+
     msg = BytesParser(policy=_email_default_policy).parsebytes(header_bytes + raw_bytes)
     if not msg.is_multipart():
         raise ValueError("Invalid multipart payload")
@@ -17747,9 +17861,9 @@ async def api_submit_feedback(request, env):
     admin_email = (getattr(env, "ADMIN_EMAIL", "") or getattr(env, "EMAIL_FROM", "") or "").strip()
     if admin_email:
         subject = f"[Alpha One Labs] New Feedback from {name}"
-        safe_name = _html.escape(name)
-        safe_email = _html.escape(email)
-        safe_description = _html.escape(description)
+        safe_name = _escape_text(name)
+        safe_email = _escape_text(email)
+        safe_description = _escape_text(description)
         html = f"""
         <h2 style="color:#7a6418">New Feedback Received</h2>
         <table style="border-collapse:collapse;width:100%;max-width:600px">
@@ -17988,13 +18102,21 @@ async def _notify_session_learners(env, p: dict, type_: str, title: str, message
     ).bind(p["activity_id"], p["host_id"], job_id).all()
     learners = list(rows.results or [])
     enc = env.ENCRYPTION_KEY
-    for learner in learners:
-        # A stable ID makes the in-app write idempotent if email needs retrying.
-        await env.DB.prepare(
-            "INSERT INTO notifications (id,user_id,type,title,message,related_id)"
-            " VALUES (?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING"
-        ).bind(f"{job_id}:{learner.user_id}", learner.user_id, type_, await encrypt_aes(title, enc),
-               await encrypt_aes(message[:1].upper() + message[1:], enc), p["session_id"]).run()
+    # Stable IDs make each batch safe to replay after a partial failure.
+    for i in range(0, len(learners), 25):
+        statements = []
+        for learner in learners[i:i + 25]:
+            statements.append(env.DB.prepare(
+                "INSERT INTO notifications (id,user_id,type,title,message,related_id)"
+                " SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM session_notification_in_app"
+                " WHERE job_id=? AND user_id=?) ON CONFLICT(id) DO NOTHING"
+            ).bind(f"{job_id}:{learner.user_id}", learner.user_id, type_, await encrypt_aes(title, enc),
+                   await encrypt_aes(message[:1].upper() + message[1:], enc), p["session_id"],
+                   job_id, learner.user_id))
+            statements.append(env.DB.prepare(
+                "INSERT OR IGNORE INTO session_notification_in_app (job_id,user_id) VALUES (?,?)"
+            ).bind(job_id, learner.user_id))
+        await env.DB.batch(statements)
 
     link = p["frontend_url"] + "/activity/" + quote(str(p["activity_ref"]), safe="")
 
@@ -18014,20 +18136,22 @@ async def _notify_session_learners(env, p: dict, type_: str, title: str, message
         if not await _send_email(email, subject, html, env):
             raise RuntimeError("Email delivery failed")
 
-    async def deliver(learner):
-        await send(learner)
-        await env.DB.prepare(
-            "INSERT OR IGNORE INTO session_notification_deliveries (job_id,user_id) VALUES (?,?)"
-        ).bind(job_id, learner.user_id).run()
-
     failed = False
     for i in range(0, len(learners), _SESSION_EMAIL_GROUP_SIZE):
         group = learners[i:i + _SESSION_EMAIL_GROUP_SIZE]
-        for result in await asyncio.gather(*(deliver(row) for row in group), return_exceptions=True):
-            if isinstance(result, Exception):
+        results = await asyncio.gather(*(send(row) for row in group), return_exceptions=True)
+        delivered = []
+        for learner, result in zip(group, results):
+            if isinstance(result, BaseException):
                 failed = True
                 print(json.dumps({"level": "error", "where": "_notify_session_learners.email",
                                   "error": type(result).__name__}))
+            else:
+                delivered.append(env.DB.prepare(
+                    "INSERT OR IGNORE INTO session_notification_deliveries (job_id,user_id) VALUES (?,?)"
+                ).bind(job_id, learner.user_id))
+        if delivered:
+            await env.DB.batch(delivered)
     if failed:
         raise RuntimeError("Incomplete session notifications")
 
@@ -18167,7 +18291,7 @@ async def api_list_notifications(req, env):
         ).bind(user["id"], limit, offset).all()
 
     enc = env.ENCRYPTION_KEY
-    key_bytes = _derive_aes_key_bytes(enc)
+    key_bytes = await _derive_aes_key_bytes(enc)
     crypto_key = await _import_aes_key(key_bytes)
     notifications = []
     for r in rows.results or []:
@@ -18349,13 +18473,21 @@ async def api_patch_notification_preferences(req, env):
     }, "Preferences updated")
 
 
-async def run_scheduled_reminders(env):
+async def run_scheduled_reminders(env, *, moved_only=False):
     """Send in-app and email reminders for sessions starting in the next day.
 
-    Cloudflare cron invokes this daily. Notifications use type `session_reminder`
+    A separate cron checks moved sessions between daily scans. Notifications use type `session_reminder`
     and `related_id=session_id` so the job is idempotent for a given session/user.
     """
     enc = env.ENCRYPTION_KEY
+    moved_filter = ""
+    if moved_only:
+        moved_filter = (
+            " AND s.status='rescheduled'"
+            " AND NOT EXISTS (SELECT 1 FROM notifications n WHERE n.user_id=e.user_id"
+            " AND n.type='session_reminder' AND n.related_id=s.id)"
+            " AND NOT EXISTS (SELECT 1 FROM notification_preferences p WHERE p.user_id=e.user_id AND p.session_notify=0)"
+        )
     try:
         rows = await env.DB.prepare(
             "SELECT s.id AS session_id,s.title AS session_title,s.start_time,s.end_time,a.id AS activity_id,a.slug AS activity_slug,a.title AS activity_title,e.user_id,u.email,u.username"
@@ -18364,6 +18496,7 @@ async def run_scheduled_reminders(env):
             " JOIN users u ON u.id=e.user_id"
             " WHERE s.status<>'cancelled'"
             " AND s.start_time IS NOT NULL AND datetime(s.start_time) BETWEEN datetime('now') AND datetime('now', '+26 hours')"
+            f"{moved_filter}"
             " ORDER BY s.start_time ASC LIMIT 500"
         ).all()
     except Exception as exc:
@@ -18415,8 +18548,13 @@ async def run_scheduled_reminders(env):
 async def on_scheduled(event, env, ctx):
     try:
         init_sentry(env)
+        if event.cron == "20 * * * *":
+            await _retry_session_jobs(env)
+            return
+        if event.cron == "50 * * * *":
+            await run_scheduled_reminders(env, moved_only=True)
+            return
         result = await run_scheduled_reminders(env)
-        await _retry_session_jobs(env)
         print(json.dumps({"level": "info", "where": "on_scheduled", "result": result}))
         await _delete_pending_files(env, 200)
     except Exception as exc:
