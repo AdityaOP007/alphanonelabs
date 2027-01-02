@@ -117,6 +117,8 @@ class MockDB:
         return [await stmt.run() for stmt in statements]
 
     def prepare(self, sql):
+        if "FROM activity_list_version v" in sql:
+            return make_stmt()  # no stored activity list, so tests need no statement for it
         self.queries.append(sql)
         if self._idx < len(self._stmts):
             stmt = self._stmts[self._idx]

@@ -317,10 +317,10 @@
     function startListPolling() {
       if (refreshTimer) return;
       refreshTimer = setInterval(() => {
-        if (!document.hidden) {
+        if (window.isVisitorActive ? window.isVisitorActive() : !document.hidden) {
           silentRefresh();
         }
-      }, 30000);
+      }, 60000);
     }
 
     function stopListPolling() {

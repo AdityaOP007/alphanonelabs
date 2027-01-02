@@ -2242,6 +2242,82 @@ async def init_db(env):
             user_id TEXT NOT NULL,
             PRIMARY KEY (job_id, user_id)
         )""",
+        # Finished activity lists: every change that a list shows raises the version.
+        """CREATE TABLE IF NOT EXISTS activity_list_version (
+            id      INTEGER PRIMARY KEY CHECK (id = 1),
+            version INTEGER NOT NULL
+        )""",
+        """INSERT OR IGNORE INTO activity_list_version (id, version) VALUES (1, 1)""",
+        """CREATE TABLE IF NOT EXISTS activity_list_cache (
+            key     TEXT PRIMARY KEY,
+            version INTEGER NOT NULL,
+            total   INTEGER NOT NULL,
+            body    TEXT NOT NULL
+        )""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_activity_added AFTER INSERT ON activities
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_activity_deleted AFTER DELETE ON activities
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_activity_changed AFTER UPDATE ON activities
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_tag_added AFTER INSERT ON activity_tags
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_tag_removed AFTER DELETE ON activity_tags
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_tag_renamed AFTER UPDATE OF name ON tags
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_enrolled AFTER INSERT ON enrollments
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_unenrolled AFTER DELETE ON enrollments
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_enrollment_changed AFTER UPDATE OF status ON enrollments
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_session_added AFTER INSERT ON sessions
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_session_deleted AFTER DELETE ON sessions
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_session_changed AFTER UPDATE OF status ON sessions
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_interest_added AFTER INSERT ON activity_interest
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_interest_removed AFTER DELETE ON activity_interest
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_interest_changed AFTER UPDATE OF status ON activity_interest
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
+        """CREATE TRIGGER IF NOT EXISTS trg_list_host_renamed AFTER UPDATE OF name ON users
+            BEGIN
+              UPDATE activity_list_version SET version=version+1 WHERE id=1;
+            END""",
     ]
     for sql in legacy_tables:
         await env.DB.prepare(sql).run()
@@ -3508,23 +3584,68 @@ def _join_rows(rows) -> str:
     return js.Array.prototype.join.call(rows, ",")
 
 
+_STORED_LIST_MAX_CHARS = 600_000  # D1 allows 2 MB per row, and a character can take 3 bytes
+
+
+async def _stored_activity_list(env, key: str):
+    """Return (the stored list as (text, how many) or None, the version to store a new one with or None)."""
+    try:
+        row = await env.DB.prepare(
+            "SELECT v.version,c.total,c.body FROM activity_list_version v"
+            " LEFT JOIN activity_list_cache c ON c.key=? AND c.version=v.version WHERE v.id=1"
+        ).bind(key).first()
+        if not row:
+            return None, None
+        if isinstance(row.body, str):
+            return (row.body, int(row.total)), None
+        return None, int(row.version)
+    except Exception as exc:
+        print(json.dumps({"level": "warn", "where": "stored_activity_list", "error": str(exc)}))
+        return None, None
+
+
+async def _store_activity_list(env, key: str, version: int, text: str, total: int) -> None:
+    """Keep a list for the next visitors. Never raises."""
+    if len(text) > _STORED_LIST_MAX_CHARS:
+        return
+    try:
+        await env.DB.prepare(
+            "INSERT OR REPLACE INTO activity_list_cache (key,version,total,body) VALUES (?,?,?,?)"
+        ).bind(key, version, total, text).run()
+    except Exception as exc:
+        print(json.dumps({"level": "warn", "where": "store_activity_list", "error": str(exc)}))
+
+
 async def _activity_list_json(env, **filters):
     """Return (the activities as JSON objects separated by commas, how many there are).
 
     The database writes the JSON. Reading every field of every activity in Python instead takes
     several times as long as Cloudflare's Free plan allows a request.
+
+    Public lists are stored: building one reads thousands of rows, and the Free plan limits those per day.
+    Host names stay encrypted in the stored text.
     """
-    sql, binds = _build_activity_list_query(**filters)
-    stmt = env.DB.prepare(_ACTIVITY_JSON_SQL + sql + ")")
-    rows = await (stmt.bind(*binds) if binds else stmt).raw()
-    text = _join_rows(rows)
+    stored = version = None
+    key = json.dumps({name: value for name, value in sorted(filters.items()) if value}, ensure_ascii=False)
+    if not filters.get("host_id") and filters.get("status", "catalog") not in _HOST_SCOPED_LIST_STATUSES:
+        # Read the version first, so a change made while building makes the new list out of date.
+        stored, version = await _stored_activity_list(env, key)
+    if stored:
+        text, total = stored
+    else:
+        sql, binds = _build_activity_list_query(**filters)
+        stmt = env.DB.prepare(_ACTIVITY_JSON_SQL + sql + ")")
+        rows = await (stmt.bind(*binds) if binds else stmt).raw()
+        text, total = _join_rows(rows), len(rows)
+        if version is not None and total:  # no empty lists: visitors can invent any number of filters
+            await _store_activity_list(env, key, version, text, total)
+        await _store_public_text(env)
     encrypted = set(_ENCRYPTED_JSON_RE.findall(text))
     if encrypted:
         plain = await _batch_decrypt_aes(encrypted, env.ENCRYPTION_KEY)
         for value in encrypted:  # few: one for each host
             text = text.replace(f'"\\u0001{value}"', json.dumps(plain[value], ensure_ascii=False))
-    await _store_public_text(env)
-    return text, len(rows)
+    return text, total
 
 
 def _first_activities(text: str, count: int) -> list:
@@ -9021,6 +9142,9 @@ def _sitemap_url_entry(loc: str, lastmod: str, changefreq: str) -> str:
 
 async def serve_sitemap_xml(request, env):
     """GET /sitemap.xml — dynamic XML sitemap for public pages and activities."""
+    hit, key = await _edge_cache_get(request)  # search engines ask often, and it reads every activity
+    if hit is not None:
+        return hit
     base_url = _frontend_url(env, request).rstrip("/")
 
     entries = []
@@ -9069,15 +9193,12 @@ async def serve_sitemap_xml(request, env):
         + "\n".join(entries)
         + "\n</urlset>\n"
     )
-    return Response(
-        xml_body,
-        status=200,
-        headers={
-            "Content-Type": "application/xml; charset=utf-8",
-            "Cache-Control": "public, max-age=300, s-maxage=600",
-            **_CORS,
-        },
-    )
+    headers = {
+        "Content-Type": "application/xml; charset=utf-8",
+        "Cache-Control": "public, max-age=300, s-maxage=3600",
+        **_CORS,
+    }
+    return await _respond_and_cache(key, xml_body, headers, "serve_sitemap_xml")
 
 
 async def serve_robots_txt(request, env):
