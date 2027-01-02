@@ -328,13 +328,17 @@
     loadActiveThreads();
     initChatModal();
 
-    // Auto-update chat history, threads, and requests every 10 seconds when tab is active
+    // While someone uses the tab: update an open chat every 10 seconds, threads and requests every minute
+    let tick = 0;
     setInterval(function () {
-      if (document.hidden) return;
-      loadActiveThreads();
-      loadPendingRequests();
+      tick += 1;
+      if (window.isVisitorActive ? !window.isVisitorActive() : document.hidden) return;
       if (activeThreadId) {
         refreshChatHistory();
+      }
+      if (tick % 6 === 0) {
+        loadActiveThreads();
+        loadPendingRequests();
       }
     }, 10000);
   });

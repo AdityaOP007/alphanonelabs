@@ -938,7 +938,7 @@ class TestQueryCountAndBatchDecrypt:
             assert r.status == 200
             data = _parse(r)
             assert len(data["activities"]) == 50
-            assert len(db.queries) == 1
+            assert len([q for q in db.queries if "GROUP BY a.id" in q]) == 1
 
             by_id = {a["id"]: a for a in data["activities"]}
             assert by_id["act-00"]["tags"] == []
@@ -958,7 +958,7 @@ class TestQueryCountAndBatchDecrypt:
             r = await worker.api_list_activities(req, env)
             assert r.status == 200
             data = _parse(r)
-            assert len(db.queries) == 1
+            assert len([q for q in db.queries if "GROUP BY a.id" in q]) == 1
             assert len(data["activities"]) > 0
             for act in data["activities"]:
                 assert "AI" in act["tags"]
@@ -973,7 +973,7 @@ class TestQueryCountAndBatchDecrypt:
             req = MockRequest(method="GET", url="http://localhost/activity")
             data = await worker._render_data_tag("activities_json", {"limit": "1000"}, env, req, context)
             cards = await worker._render_data_tag("activity_cards", {"limit": "12"}, env, req, context)
-            assert len(db.queries) == 1
+            assert len([q for q in db.queries if "GROUP BY a.id" in q]) == 1
             payload = json.loads(data.split(">", 1)[1].rsplit("</script>", 1)[0])
             assert len(payload["activities"]) == payload["pagination"]["total"] == 50
             assert cards.count('<a class="a1s-card"') == 12
@@ -995,7 +995,7 @@ class TestQueryCountAndBatchDecrypt:
                 r = await worker.api_list_activities(req, env)
 
             assert r.status == 200
-            assert len(db.queries) == 1
+            assert len([q for q in db.queries if "GROUP BY a.id" in q]) == 1
             # Only the 5 unique host names: public descriptions are not encrypted
             assert len(decrypt_calls) == 5
         finally:

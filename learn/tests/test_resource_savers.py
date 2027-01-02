@@ -130,3 +130,12 @@ class TestEdgeCachedPages:
         second = await worker.api_list_activities_cached(MockRequest(url=url), env)
         assert second is cache.kept[url] and second.body == first.body
         assert second.headers["Access-Control-Allow-Origin"] == "*"
+
+    async def test_sitemap_reads_the_database_once(self, cache):
+        db = MockDB([make_stmt(all_results=[])])
+        request = MockRequest(url="http://localhost/sitemap.xml")
+        first = await worker.serve_sitemap_xml(request, make_env(db=db))
+        second = await worker.serve_sitemap_xml(request, make_env(db=db))
+        assert second is cache.kept["http://localhost/sitemap.xml"] and second.body == first.body
+        assert len(db.queries) == 1
+        assert "s-maxage=3600" in second.headers["Cache-Control"]

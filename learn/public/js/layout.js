@@ -302,18 +302,38 @@ async function refreshUnreadBadge() {
 
 window.refreshUnreadBadge = refreshUnreadBadge;
 
+// A tab that is left open must not keep asking the server: every request counts towards a daily limit.
+const IDLE_AFTER_MS = 10 * 60 * 1000;
+let lastVisitorActivity = Date.now();
+
+function isVisitorActive() {
+    return !document.hidden && Date.now() - lastVisitorActivity < IDLE_AFTER_MS;
+}
+
+window.isVisitorActive = isVisitorActive;
+
+// Not 'scroll': the page scrolls by itself when new notifications arrive.
+['pointerdown', 'pointermove', 'keydown', 'wheel', 'touchmove'].forEach((type) => {
+    document.addEventListener(type, () => {
+        const wasIdle = Date.now() - lastVisitorActivity >= IDLE_AFTER_MS;
+        lastVisitorActivity = Date.now();
+        if (wasIdle && unreadPollTimer) refreshUnreadBadge();
+    }, { passive: true, capture: true });
+});
+
 var unreadPollTimer = null;
 
 function startUnreadPolling() {
     if (unreadPollTimer) return;
-    // Poll gently and only while the tab is visible; catch up when it becomes visible again.
+    // Poll gently and only while someone uses the tab; catch up when they return.
     unreadPollTimer = setInterval(() => {
-        if (!document.hidden) refreshUnreadBadge();
-    }, 60000);
+        if (isVisitorActive()) refreshUnreadBadge();
+    }, 120000);
     refreshUnreadBadge();
 }
 
 document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) lastVisitorActivity = Date.now();
     if (!document.hidden && unreadPollTimer) refreshUnreadBadge();
 });
 
