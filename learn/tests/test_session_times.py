@@ -329,6 +329,8 @@ class TestEditDialogFields:
         (UTC, {"end_time": ""}, {"start_time": "2027-01-10 12:30Z", "end_time": ""}),
         ({**UTC, "start_time": "2027-01-10T18:00:00+05:30"}, {"end_time": "2027-01-10T20:00"},
          {"start_time": "2027-01-10T18:00:00+05:30", "end_time": "2027-01-10 14:30Z"}),
+        ({**UTC, "start_time": "2027-01-10 18:00+0530"}, {"end_time": "2027-01-10T20:00"},
+         {"start_time": "2027-01-10 18:00+05:30", "end_time": "2027-01-10 14:30Z"}),
         ({**UTC, "start_time": "soon"}, {"end_time": "2027-01-10T20:00"}, {"end_time": "2027-01-10 14:30Z"}),
     ])
     def test_fields_sent(self, stored, edits, sent):

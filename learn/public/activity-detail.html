@@ -772,7 +772,7 @@
         const stored = dialogSession[name] || '';
         const changed = name in changes;
         if (!changed && stored && !value) return; // a stored value the input cannot show: leave it alone
-        changes[name] = changed || SessionTime.isLegacy(stored) ? SessionTime.toUtc(value) : stored;
+        changes[name] = changed || SessionTime.isLegacy(stored) ? SessionTime.toUtc(value) : stored.replace(/([+-]\d{2})(\d{2})$/, '$1:$2'); // the server wants a colon
       });
     }
     return changes;

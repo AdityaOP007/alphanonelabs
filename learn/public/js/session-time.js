@@ -3,7 +3,7 @@
  * Older rows have no timezone ("legacy"): we cannot know which one was meant, so they are shown as stored.
  */
 const SessionTime = (() => {
-  const STORED = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)(?:\.\d+)?(Z|[+-]\d{2}:\d{2})?$/;
+  const STORED = /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})?$/;
   const DISPLAY = { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', timeZoneName: 'short' };
   const pad = (n, width = 2) => String(n).padStart(width, '0');
 
@@ -15,8 +15,8 @@ const SessionTime = (() => {
   /** Stored value -> Date, or null. A legacy value is read in the viewer's timezone. */
   function parse(value) {
     if (!value) return null;
-    // Safari can reject a space between the date and the time.
-    const date = new Date(String(value).replace(/^(\d{4}-\d{2}-\d{2}) /, '$1T'));
+    // Browsers can reject a space between the date and the time, and an offset without a colon.
+    const date = new Date(String(value).replace(/^(\d{4}-\d{2}-\d{2}) /, '$1T').replace(/(:\d{2}(?:\.\d+)?[+-]\d{2})(\d{2})$/, '$1:$2'));
     return isNaN(date.getTime()) ? null : date;
   }
 
