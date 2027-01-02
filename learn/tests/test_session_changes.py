@@ -356,7 +356,7 @@ class TestSessionChangeReminders:
         assert (await _patch(db, {"start_time": self._soon(db, "+1 hour")})).status == 200
         before = len(emails)
         for _ in range(2):
-            await worker.on_scheduled(SimpleNamespace(cron="2-59/5 * * * *"), make_env(db=db), None)
+            await worker.on_scheduled(SimpleNamespace(cron="50 * * * *"), make_env(db=db), None)
         assert len(emails) == before + 1
         assert await self._remind(db) == 0
 
@@ -395,8 +395,8 @@ class TestCancelledSessionsAreNotCounted:
         assert [a["session_count"] for a in json.loads(r.body)["hosted_activities"]] == [1]
 
     async def test_server_rendered_list(self, db):
-        payload = await worker._server_list_activities(make_env(db=db))
-        assert [a["session_count"] for a in payload["activities"]] == [1]
+        text, _ = await worker._server_activity_list_json(make_env(db=db))
+        assert [a["session_count"] for a in json.loads(f"[{text}]")] == [1]
 
     async def test_classes_near_me(self, db):
         async def near(code):
@@ -425,7 +425,7 @@ async def test_retry_schedule_is_separate_from_daily_work(db, monkeypatch):
     monkeypatch.setattr(worker, "_retry_session_jobs", retry)
     monkeypatch.setattr(worker, "run_scheduled_reminders", reminders)
     monkeypatch.setattr(worker, "_delete_pending_files", cleanup)
-    await worker.on_scheduled(SimpleNamespace(cron="*/5 * * * *"), env, None)
+    await worker.on_scheduled(SimpleNamespace(cron="20 * * * *"), env, None)
     retry.assert_awaited_once_with(env)
     reminders.assert_not_awaited()
     cleanup.assert_not_awaited()

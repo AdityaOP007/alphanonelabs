@@ -18494,10 +18494,10 @@ async def run_scheduled_reminders(env, *, moved_only=False):
 async def on_scheduled(event, env, ctx):
     try:
         init_sentry(env)
-        if event.cron == "*/5 * * * *":
+        if event.cron == "20 * * * *":
             await _retry_session_jobs(env)
             return
-        if event.cron == "2-59/5 * * * *":
+        if event.cron == "50 * * * *":
             await run_scheduled_reminders(env, moved_only=True)
             return
         result = await run_scheduled_reminders(env)

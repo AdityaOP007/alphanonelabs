@@ -158,6 +158,9 @@ class _SqliteStmt:
         rows = [MockRow(**dict(row)) for row in cur.fetchall()]
         return SimpleNamespace(results=rows, meta=SimpleNamespace(changes=max(cur.rowcount, 0)))
 
+    async def raw(self):
+        return [list(row) for row in self._con.execute(self._sql, self._args)]
+
     async def all(self):
         return self._execute()
 
